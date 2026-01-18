@@ -51,7 +51,7 @@ wheel.expand-macos-universal-tags = false
 cmake.version = ">=3.26.1"
 ninja.version = ">=1.11"
 build.verbose = true
-cmake.build-type = "Release"
+cmake.build-type = "Debug"
 cmake.args = []
 wheel.packages = ["src/jax_callback"]
 wheel.install-dir = "jax_callback"

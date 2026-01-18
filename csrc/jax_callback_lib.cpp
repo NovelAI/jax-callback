@@ -30,7 +30,7 @@ nb::capsule EncapsulateFfiCall(T *fn) {
   return nb::capsule(reinterpret_cast<void *>(fn));
 }
 
-nb::ndarray<nb::array_api> to_ndarray(const ffi::AnyBuffer &buffer) {
+nb::ndarray<nb::jax> to_ndarray(const ffi::AnyBuffer &buffer) {
     // Convert XLA DataType to DLPack dtype
     auto xla_dtype = buffer.element_type();
 
@@ -91,7 +91,7 @@ nb::ndarray<nb::array_api> to_ndarray(const ffi::AnyBuffer &buffer) {
 
     // Create and return the ndarray
     // Using C-order by default, no strides specified (will be computed automatically)
-    return nb::ndarray<nb::array_api>(
+    return nb::ndarray<nb::jax>(
         data,
         ndim,
         shape.data(),
@@ -131,6 +131,9 @@ ffi::Error callback_fn_impl(
     ffi::RemainingArgs args,
     ffi::RemainingRets rets,
     int cb_idx) {
+    // Acquire GIL before any Python API calls
+    nb::gil_scoped_acquire gil;
+
     if (callback.is_none()) {
         return ffi::Error(ffi::ErrorCode::kUnimplemented, "Callback function is not set.");
     }
@@ -141,7 +144,7 @@ ffi::Error callback_fn_impl(
         if (!may_arg) {
             return may_arg.error();
         }
-        nb::ndarray<nb::array_api> arr = to_ndarray(may_arg.value());
+        nb::ndarray<nb::jax> arr = to_ndarray(may_arg.value());
         py_args.append(arr);
     }
     cudaStreamSynchronize(stream);

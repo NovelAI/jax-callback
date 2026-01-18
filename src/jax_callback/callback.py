@@ -9,7 +9,7 @@ def callback(cb_idx, arrays):
     print(f"Callback index: {cb_idx}")
     print(f"Received {len(arrays)} arrays:")
     for i, arr in enumerate(arrays):
-        print(f" Array {i}: {arr}")
+        print(f" Array {i}: shape={arr.shape} dtype={arr.dtype} device={arr.device}")
     return arrays
 
 jax_callback_lib.set_callback(callback)
