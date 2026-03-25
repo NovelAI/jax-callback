@@ -1,26 +1,48 @@
 import jax
 import jax.numpy as jnp
-import jax.interpreters.mlir
-import jax_callback_lib
-print(jax_callback_lib)
+from jax_callback.callback import make_callback, general_callback
 
-def callback(cb_idx, arrays):
-    print("Hello from JAX callback!")
-    print(f"Callback index: {cb_idx}")
-    print(f"Received {len(arrays)} arrays:")
+
+# Simple callback that doubles each input array
+def my_callback(*arrays, scale=1):
+    print(arrays)
+    print(f"my_callback called with {len(arrays)} arrays, scale={scale}")
     for i, arr in enumerate(arrays):
-        print(f" Array {i}: shape={arr.shape} dtype={arr.dtype} device={arr.device}")
-    # raise RuntimeError("Intentional error from callback")
-    return arrays
+        print(f"  Array {i}: shape={arr.shape} dtype={arr.dtype} device={getattr(arr, 'device', 'cpu')}")
+    return tuple(arr * scale for arr in arrays)
 
-jax_callback_lib.set_callback(callback)
-print("Callback has been set.")
-# jax_callback_lib.invoke_callback()
-# print("Callback has been invoked.")
 
-for name, cb in jax_callback_lib.get_ffi_registrations().items():
-    jax.ffi.register_ffi_target(name, cb, platform='CUDA')
+cb = general_callback(
+    name="my_callback",
+    cb=my_callback,
+    abstract_eval=lambda *args, **kwargs: tuple(args),
+    sync=False,
+)
 
-func = jax.ffi.ffi_call(
-    'jax_cb_callback_fn', jax.ShapeDtypeStruct((3, 4), jnp.float32))
-print(func(jnp.zeros((3,4), dtype=jnp.float32), cb_idx=0))
+x = jnp.ones((3, 4), dtype=jnp.bfloat16)
+result = cb(x, scale=2)
+print("Result:", result)
+
+@jax.jit
+def func(x):
+    return cb(x, scale=3)
+print(func.lower(x).compile().as_text())
+
+# Test sync mode (numpy arrays)
+def my_sync_callback(*arrays, msg="hello"):
+    print(f"my_sync_callback called, msg={msg}")
+    for i, arr in enumerate(arrays):
+        print(f"  Array {i}: type={type(arr).__name__} shape={arr.shape} dtype={arr.dtype}")
+    return tuple(arr * 2 for arr in arrays)
+
+
+sync_cb = general_callback(
+    name="my_sync_callback",
+    cb=my_sync_callback,
+    abstract_eval=lambda *args, **kwargs: tuple(args),
+    sync=True,
+)
+
+y = jnp.array([1.0, 2.0, 3.0], dtype=jnp.bfloat16)
+sync_result = sync_cb(y, msg="This is a sync callback")
+print("Sync result:", sync_result)

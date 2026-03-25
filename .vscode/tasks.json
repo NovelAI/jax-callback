@@ -17,5 +17,11 @@
         "command": ["uv", "pip", "install", "--verbose", "-e", "."],
         "problemMatcher": []
       },
+      {
+        "label": "build and install (debug)",
+        "type": "shell",
+        "command": ["uv", "pip", "install", "--reinstall", "--verbose", "-e", "."],
+        "problemMatcher": []
+      },
     ]
   }

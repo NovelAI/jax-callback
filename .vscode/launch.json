@@ -1,6 +1,4 @@
 {
-    // Use IntelliSense to learn about possible attributes.
-    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
     "configurations": [
         {
@@ -9,13 +7,26 @@
             "request": "launch",
             "program": "${workspaceFolder}/.venv/bin/python",
             "args": [
-                "${workspaceFolder}/src/jax_callback/callback.py"
+                "${workspaceFolder}/main.py"
             ],
             "stopAtEntry": false,
             "cwd": "${workspaceFolder}",
             "environment": [],
             "externalConsole": false,
-            "MIMode": "gdb"
+            "MIMode": "gdb",
+            "preLaunchTask": "build and install (debug)",
+            "setupCommands": [
+                {
+                    "description": "Enable pretty-printing for gdb",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                },
+                {
+                    "description": "Catch std::bad_cast throws",
+                    "text": "catch throw std::bad_cast",
+                    "ignoreFailures": true
+                }
+            ]
         }
     ]
 }

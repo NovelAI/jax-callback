@@ -6,8 +6,12 @@
 #include <xla/ffi/api/ffi.h>
 #include <cuda_runtime_api.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
 #include <vector>
 #include <stdexcept>
+#include <unordered_map>
+#include <string>
+#include <mutex>
 
 namespace ffi = xla::ffi;
 namespace nb = nanobind;
@@ -23,7 +27,7 @@ namespace {
 
 inline ffi::Error CudaErrorToStatus(cudaError_t err) {
     if (err == cudaSuccess) {
-        return ffi::Error(); // Success
+        return ffi::Error();
     } else {
         return ffi::Error(ffi::ErrorCode::kInternal,
                             std::string("CUDA Error: ") + cudaGetErrorString(err));
@@ -37,7 +41,14 @@ inline ffi::Error CudaErrorToStatus(cudaError_t err) {
       return CudaErrorToStatus(_status);     \
   } while (0)
 
-nb::object callback = nb::none();
+// Callback registry: name -> Python callable
+std::unordered_map<std::string, nb::object>* callback_registry() {
+    // static: we don't deallocate at end of the program as that requires the gil
+    static std::unordered_map<std::string, nb::object>* registry =
+        new std::unordered_map<std::string, nb::object>();
+    return registry;
+}
+std::mutex registry_mutex;
 
 template <typename T>
 nb::capsule EncapsulateFfiCall(T *fn) {
@@ -46,99 +57,181 @@ nb::capsule EncapsulateFfiCall(T *fn) {
   return nb::capsule(reinterpret_cast<void *>(fn));
 }
 
-nb::ndarray<nb::jax> to_jax(const ffi::AnyBuffer &buffer) {
-    // Convert XLA DataType to DLPack dtype
-    auto xla_dtype = buffer.element_type();
+// DLPack dtype from XLA dtype
+struct DlpackDtype {
+    uint8_t code;
+    uint8_t bits;
+};
 
-    // Create DLPack dtype struct
-    uint8_t code, bits;
-    uint16_t lanes = 1;
-
+DlpackDtype xla_dtype_to_dlpack(ffi::DataType xla_dtype) {
     switch (xla_dtype) {
         case ffi::DataType::PRED:
-            code = uint8_t(nb::dlpack::dtype_code::Bool); bits = 8; break;
+            return {uint8_t(nb::dlpack::dtype_code::Bool), 8};
         case ffi::DataType::S8:
-            code = uint8_t(nb::dlpack::dtype_code::Int); bits = 8; break;
+            return {uint8_t(nb::dlpack::dtype_code::Int), 8};
         case ffi::DataType::S16:
-            code = uint8_t(nb::dlpack::dtype_code::Int); bits = 16; break;
+            return {uint8_t(nb::dlpack::dtype_code::Int), 16};
         case ffi::DataType::S32:
-            code = uint8_t(nb::dlpack::dtype_code::Int); bits = 32; break;
+            return {uint8_t(nb::dlpack::dtype_code::Int), 32};
         case ffi::DataType::S64:
-            code = uint8_t(nb::dlpack::dtype_code::Int); bits = 64; break;
+            return {uint8_t(nb::dlpack::dtype_code::Int), 64};
         case ffi::DataType::U8:
-            code = uint8_t(nb::dlpack::dtype_code::UInt); bits = 8; break;
+            return {uint8_t(nb::dlpack::dtype_code::UInt), 8};
         case ffi::DataType::U16:
-            code = uint8_t(nb::dlpack::dtype_code::UInt); bits = 16; break;
+            return {uint8_t(nb::dlpack::dtype_code::UInt), 16};
         case ffi::DataType::U32:
-            code = uint8_t(nb::dlpack::dtype_code::UInt); bits = 32; break;
+            return {uint8_t(nb::dlpack::dtype_code::UInt), 32};
         case ffi::DataType::U64:
-            code = uint8_t(nb::dlpack::dtype_code::UInt); bits = 64; break;
+            return {uint8_t(nb::dlpack::dtype_code::UInt), 64};
         case ffi::DataType::F16:
-            code = uint8_t(nb::dlpack::dtype_code::Float); bits = 16; break;
+            return {uint8_t(nb::dlpack::dtype_code::Float), 16};
         case ffi::DataType::F32:
-            code = uint8_t(nb::dlpack::dtype_code::Float); bits = 32; break;
+            return {uint8_t(nb::dlpack::dtype_code::Float), 32};
         case ffi::DataType::F64:
-            code = uint8_t(nb::dlpack::dtype_code::Float); bits = 64; break;
+            return {uint8_t(nb::dlpack::dtype_code::Float), 64};
         case ffi::DataType::BF16:
-            code = uint8_t(nb::dlpack::dtype_code::Bfloat); bits = 16; break;
+            return {uint8_t(nb::dlpack::dtype_code::Bfloat), 16};
         case ffi::DataType::C64:
-            code = uint8_t(nb::dlpack::dtype_code::Complex); bits = 64; break;
+            return {uint8_t(nb::dlpack::dtype_code::Complex), 64};
         case ffi::DataType::C128:
-            code = uint8_t(nb::dlpack::dtype_code::Complex); bits = 128; break;
+            return {uint8_t(nb::dlpack::dtype_code::Complex), 128};
         default:
             throw std::runtime_error("Unsupported data type");
     }
+}
 
-    // Get shape and dimensions
+nb::ndarray<nb::jax> to_jax(const ffi::AnyBuffer &buffer) {
+    auto [code, bits] = xla_dtype_to_dlpack(buffer.element_type());
     auto dims = buffer.dimensions();
-    size_t ndim = dims.size();
     std::vector<size_t> shape(dims.begin(), dims.end());
+    nb::dlpack::dtype dtype = {code, bits, 1};
 
-    // Get data pointer
-    void* data = buffer.untyped_data();
-
-    // Create DLPack dtype
-    nb::dlpack::dtype dtype = {code, bits, lanes};
-
-    // Device is CUDA GPU (device_type = 2 for CUDA in DLPack)
-    // Device ID can be 0 by default (would need context to get actual device)
-    int32_t device_type = 2;  // CUDA
-    int32_t device_id = 0;
-
-    // Create and return the ndarray
-    // Using C-order by default, no strides specified (will be computed automatically)
     return nb::ndarray<nb::jax>(
-        data,
-        ndim,
+        buffer.untyped_data(),
+        dims.size(),
         shape.data(),
         nb::handle(),  // no owner
-        nullptr,       // strides (nullptr = auto-compute)
+        nullptr,       // strides
         dtype,
-        device_type,
-        device_id
+        2,   // device_type = CUDA
+        0    // device_id
+    );
+}
+
+nb::ndarray<nb::numpy> to_numpy(const ffi::AnyBuffer &buffer) {
+    auto [code, bits] = xla_dtype_to_dlpack(buffer.element_type());
+    auto dims = buffer.dimensions();
+    std::vector<size_t> shape(dims.begin(), dims.end());
+    nb::dlpack::dtype dtype = {code, bits, 1};
+
+    size_t nbytes = buffer.size_bytes();
+    void* host_ptr = malloc(nbytes);
+    if (!host_ptr) {
+        throw std::runtime_error("Failed to allocate host memory");
+    }
+    cudaError_t err = cudaMemcpy(host_ptr, buffer.untyped_data(), nbytes, cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        free(host_ptr);
+        throw std::runtime_error(std::string("cudaMemcpy D2H failed: ") + cudaGetErrorString(err));
+    }
+
+    nb::capsule owner(host_ptr, [](void* p) noexcept { free(p); });
+
+    return nb::ndarray<nb::numpy>(
+        host_ptr,
+        dims.size(),
+        shape.data(),
+        owner,
+        nullptr,  // strides
+        dtype,
+        1,   // device_type = CPU
+        0    // device_id
     );
 }
 
 ffi::Error CopyToBuffer(cudaStream_t stream,
-    int32_t device, nb::ndarray<> arr, ffi::AnyBuffer &buffer) {
-    // Copy from output array to result buffer
+    nb::ndarray<> arr, ffi::AnyBuffer &buffer, cudaMemcpyKind kind) {
     void* dst = buffer.untyped_data();
     void* src = arr.data();
     size_t size_bytes = buffer.size_bytes();
 
-    cudaError_t err = cudaMemcpyAsync(
-        dst,
-        src,
-        size_bytes,
-        cudaMemcpyDeviceToDevice,
-        stream
-    );
-
+    cudaError_t err = cudaMemcpyAsync(dst, src, size_bytes, kind, stream);
     if (err != cudaSuccess) {
         return ffi::Error(ffi::ErrorCode::kInternal,
                             std::string("cudaMemcpyAsync failed: ") + cudaGetErrorString(err));
     }
-    return ffi::Error(); // Success
+    return ffi::Error();
+}
+
+// Convert a scalar attr value to a Python object
+nb::object scalar_to_python(const XLA_FFI_Scalar* scalar) {
+    switch (scalar->dtype) {
+        case XLA_FFI_DataType_PRED:
+            return nb::cast(*static_cast<bool*>(scalar->value));
+        case XLA_FFI_DataType_S8:
+            return nb::cast(*static_cast<int8_t*>(scalar->value));
+        case XLA_FFI_DataType_S16:
+            return nb::cast(*static_cast<int16_t*>(scalar->value));
+        case XLA_FFI_DataType_S32:
+            return nb::cast(*static_cast<int32_t*>(scalar->value));
+        case XLA_FFI_DataType_S64:
+            return nb::cast(*static_cast<int64_t*>(scalar->value));
+        case XLA_FFI_DataType_U8:
+            return nb::cast(*static_cast<uint8_t*>(scalar->value));
+        case XLA_FFI_DataType_U16:
+            return nb::cast(*static_cast<uint16_t*>(scalar->value));
+        case XLA_FFI_DataType_U32:
+            return nb::cast(*static_cast<uint32_t*>(scalar->value));
+        case XLA_FFI_DataType_U64:
+            return nb::cast(*static_cast<uint64_t*>(scalar->value));
+        case XLA_FFI_DataType_F32:
+            return nb::cast(*static_cast<float*>(scalar->value));
+        case XLA_FFI_DataType_F64:
+            return nb::cast(*static_cast<double*>(scalar->value));
+        default:
+            throw std::runtime_error("Unsupported scalar dtype in attrs");
+    }
+}
+
+// Forward declaration
+nb::dict dict_from_raw_attrs(const XLA_FFI_Attrs* attrs);
+
+// Convert raw XLA_FFI_Attrs to nb::dict
+nb::dict dict_from_raw_attrs(const XLA_FFI_Attrs* attrs) {
+    nb::dict result;
+    for (int64_t i = 0; i < attrs->size; ++i) {
+        nb::str name(attrs->names[i]->ptr, attrs->names[i]->len);
+        XLA_FFI_AttrType type = attrs->types[i];
+        void* attr = attrs->attrs[i];
+
+        switch (type) {
+            case XLA_FFI_AttrType_SCALAR: {
+                auto* scalar = static_cast<XLA_FFI_Scalar*>(attr);
+                result[name] = scalar_to_python(scalar);
+                break;
+            }
+            case XLA_FFI_AttrType_STRING: {
+                auto* span = static_cast<XLA_FFI_ByteSpan*>(attr);
+                result[name] = nb::str(span->ptr, span->len);
+                break;
+            }
+            case XLA_FFI_AttrType_DICTIONARY: {
+                auto* nested = static_cast<XLA_FFI_Attrs*>(attr);
+                result[name] = dict_from_raw_attrs(nested);
+                break;
+            }
+            case XLA_FFI_AttrType_ARRAY: {
+                // Skip arrays for now — stretch goal
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+// Convert ffi::Dictionary to nb::dict
+nb::dict dict_from_ffi(const ffi::Dictionary& dict) {
+    return dict_from_raw_attrs(dict.raw_attrs());
 }
 
 ffi::Error callback_fn_impl(
@@ -146,46 +239,62 @@ ffi::Error callback_fn_impl(
     int32_t device,
     ffi::RemainingArgs args,
     ffi::RemainingRets rets,
-    int cb_idx) {
+    std::string_view callback_name,
+    bool sync,
+    ffi::Dictionary attrs) {
     // Acquire GIL before any Python API calls
     nb::gil_scoped_acquire gil;
 
-    if (callback.is_none()) {
-        return ffi::Error(ffi::ErrorCode::kUnimplemented, "Callback function is not set.");
+    // Look up callback in registry
+    std::string name_str(callback_name);
+    nb::object callable;
+    {
+        std::lock_guard<std::mutex> lock(registry_mutex);
+        auto it = callback_registry()->find(name_str);
+        if (it == callback_registry()->end()) {
+            return ffi::Error(ffi::ErrorCode::kNotFound,
+                "No callback registered with name '" + name_str + "'");
+        }
+        callable = it->second;
     }
-    // Call the Python callback function
+
+    nb::dict kwargs = dict_from_ffi(attrs);
+
+    // Synchronize stream before calling Python
+    XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+
+    // Build argument list
     nb::list py_args;
     for (size_t i = 0; i < args.size(); ++i) {
         auto may_arg = args.get<ffi::AnyBuffer>(i);
         if (!may_arg) {
             return may_arg.error();
         }
-        nb::ndarray<nb::jax> arr = to_jax(may_arg.value());
-        py_args.append(arr);
+        if (sync) {
+            py_args.append(to_numpy(may_arg.value()));
+        } else {
+            py_args.append(to_jax(may_arg.value()));
+        }
     }
-    XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
-    nb::list out = nb::cast<nb::list>(callback(cb_idx, py_args));
+
+    // Call the Python callback: callable(*py_args, **kwargs)
+    nb::list out = nb::cast<nb::list>(callable(*py_args, **kwargs));
+
+    // Copy results back to output buffers
+    cudaMemcpyKind copy_kind = sync ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     for (size_t i = 0; i < out.size(); ++i) {
         nb::ndarray<> arr = nb::cast<nb::ndarray<>>(out[i]);
-
-        // Get the destination buffer from rets
         auto may_ret = rets.get<ffi::AnyBuffer>(i);
         if (!may_ret) {
             return may_ret.error();
         }
         auto ret_buffer = may_ret.value();
-
-        // Copy from output array to result buffer
-        XLA_FFI_RETURN_IF_ERROR(CopyToBuffer(
-            stream,
-            device,
-            arr,
-            *ret_buffer
-        ));
+        XLA_FFI_RETURN_IF_ERROR(CopyToBuffer(stream, arr, *ret_buffer, copy_kind));
     }
-    // The output arrays will be deallocated after this, so we need to synchronize.
+
+    // Synchronize to ensure copies complete before buffers are freed
     XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
-    return ffi::Error(); // Success
+    return ffi::Error();
 }
 
 XLA_FFI_DEFINE_HANDLER(
@@ -195,7 +304,9 @@ XLA_FFI_DEFINE_HANDLER(
 		.Ctx<ffi::DeviceOrdinal>()
 		.RemainingArgs()
 		.RemainingRets()
-        .Attr<int64_t>("cb_idx")
+        .Attr<std::string_view>("callback_name")
+        .Attr<bool>("sync")
+        .Attr<ffi::Dictionary>("attrs")
 );
 
 nb::dict FFIRegistrations() {
@@ -207,19 +318,18 @@ nb::dict FFIRegistrations() {
 }  // namespace
 
 NB_MODULE(jax_callback_lib, m) {
-    m.doc() = "faster callback lib";
-    m.def("set_callback", [](nb::object cb) {
-        callback = cb;
+    m.doc() = "JAX callback library with C++ callback registry";
+    m.def("register_callback", [](std::string name, nb::object cb) {
+        std::lock_guard<std::mutex> lock(registry_mutex);
+        auto it = callback_registry()->find(name);
+        if (it != callback_registry()->end()) {
+            if (!it->second.is(cb)) {
+                throw std::runtime_error(
+                    "Callback '" + name + "' already registered with a different callable");
+            }
+            return;
+        }
+        (*callback_registry())[name] = cb;
     });
-    // m.def("invoke_callback", []() {
-    //     if (!callback.is_none()) {
-    //         callback();
-    //     }
-    // });
 	m.def("get_ffi_registrations", &FFIRegistrations);
-
-    // m.def("varlen_fwd", &mha_varlen_fwd, "Forward pass (variable length)");
-    // m.def("bwd", &mha_bwd, "Backward pass");
-    // m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
-    // m.def("fwd_kvcache", &mha_fwd_kvcache, "Forward pass, with KV-cache");
 }

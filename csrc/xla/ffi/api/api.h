@@ -1246,6 +1246,8 @@ class DictionaryBase {
 
   bool contains(std::string_view name) const { return Find(name).has_value(); }
 
+  const XLA_FFI_Attrs* raw_attrs() const { return attrs_; }
+
  protected:
   template <typename T, typename... Ts>
   friend struct DecodeDictionaryAttr;
