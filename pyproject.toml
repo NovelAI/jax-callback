@@ -4,7 +4,11 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["nanobind>=2.0.0"]
+dependencies = [
+    "nanobind>=2.0.0",
+    "redis",
+    "flatbuffers",
+]
 
 [build-system]
 requires = [

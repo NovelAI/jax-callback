@@ -21,6 +21,22 @@ namespace {
       return _status;                        \
   } while (0)
 
+inline ffi::Error CudaErrorToStatus(cudaError_t err) {
+    if (err == cudaSuccess) {
+        return ffi::Error(); // Success
+    } else {
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                            std::string("CUDA Error: ") + cudaGetErrorString(err));
+    }
+}
+
+#define XLA_FFI_CUDA_RETURN_IF_ERROR(expr) \
+  do {                                       \
+    cudaError_t _status = (expr);           \
+    if (_status != cudaSuccess)              \
+      return CudaErrorToStatus(_status);     \
+  } while (0)
+
 nb::object callback = nb::none();
 
 template <typename T>
@@ -30,7 +46,7 @@ nb::capsule EncapsulateFfiCall(T *fn) {
   return nb::capsule(reinterpret_cast<void *>(fn));
 }
 
-nb::ndarray<nb::jax> to_ndarray(const ffi::AnyBuffer &buffer) {
+nb::ndarray<nb::jax> to_jax(const ffi::AnyBuffer &buffer) {
     // Convert XLA DataType to DLPack dtype
     auto xla_dtype = buffer.element_type();
 
@@ -144,10 +160,10 @@ ffi::Error callback_fn_impl(
         if (!may_arg) {
             return may_arg.error();
         }
-        nb::ndarray<nb::jax> arr = to_ndarray(may_arg.value());
+        nb::ndarray<nb::jax> arr = to_jax(may_arg.value());
         py_args.append(arr);
     }
-    cudaStreamSynchronize(stream);
+    XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
     nb::list out = nb::cast<nb::list>(callback(cb_idx, py_args));
     for (size_t i = 0; i < out.size(); ++i) {
         nb::ndarray<> arr = nb::cast<nb::ndarray<>>(out[i]);
@@ -168,7 +184,7 @@ ffi::Error callback_fn_impl(
         ));
     }
     // The output arrays will be deallocated after this, so we need to synchronize.
-    cudaStreamSynchronize(stream);
+    XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
     return ffi::Error(); // Success
 }
 
