@@ -149,6 +149,37 @@ nb::ndarray<nb::numpy> to_numpy(const ffi::AnyBuffer &buffer) {
     );
 }
 
+nb::ndarray<nb::jax> to_jax_cpu(const ffi::AnyBuffer &buffer) {
+    auto [code, bits] = xla_dtype_to_dlpack(buffer.element_type());
+    auto dims = buffer.dimensions();
+    std::vector<size_t> shape(dims.begin(), dims.end());
+    nb::dlpack::dtype dtype = {code, bits, 1};
+
+    size_t nbytes = buffer.size_bytes();
+    void* host_ptr = malloc(nbytes);
+    if (!host_ptr) {
+        throw std::runtime_error("Failed to allocate host memory");
+    }
+    cudaError_t err = cudaMemcpy(host_ptr, buffer.untyped_data(), nbytes, cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        free(host_ptr);
+        throw std::runtime_error(std::string("cudaMemcpy D2H failed: ") + cudaGetErrorString(err));
+    }
+
+    nb::capsule owner(host_ptr, [](void* p) noexcept { free(p); });
+
+    return nb::ndarray<nb::jax>(
+        host_ptr,
+        dims.size(),
+        shape.data(),
+        owner,
+        nullptr,  // strides
+        dtype,
+        1,   // device_type = CPU
+        0    // device_id
+    );
+}
+
 ffi::Error CopyToBuffer(cudaStream_t stream,
     nb::ndarray<> arr, ffi::AnyBuffer &buffer, cudaMemcpyKind kind) {
     void* dst = buffer.untyped_data();
@@ -240,7 +271,7 @@ ffi::Error callback_fn_impl(
     ffi::RemainingArgs args,
     ffi::RemainingRets rets,
     std::string_view callback_name,
-    bool sync,
+    std::string_view platform,
     ffi::Dictionary attrs) {
     // Acquire GIL before any Python API calls
     nb::gil_scoped_acquire gil;
@@ -270,10 +301,15 @@ ffi::Error callback_fn_impl(
         if (!may_arg) {
             return may_arg.error();
         }
-        if (sync) {
-            py_args.append(to_numpy(may_arg.value()));
-        } else {
+        if (platform == "jax:cuda") {
             py_args.append(to_jax(may_arg.value()));
+        } else if (platform == "numpy") {
+            py_args.append(to_numpy(may_arg.value()));
+        } else if (platform == "jax:cpu") {
+            py_args.append(to_jax_cpu(may_arg.value()));
+        } else {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                "Unknown platform: " + std::string(platform));
         }
     }
 
@@ -281,7 +317,7 @@ ffi::Error callback_fn_impl(
     nb::list out = nb::cast<nb::list>(callable(*py_args, **kwargs));
 
     // Copy results back to output buffers
-    cudaMemcpyKind copy_kind = sync ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    cudaMemcpyKind copy_kind = (platform == "jax:cuda") ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
     for (size_t i = 0; i < out.size(); ++i) {
         nb::ndarray<> arr = nb::cast<nb::ndarray<>>(out[i]);
         auto may_ret = rets.get<ffi::AnyBuffer>(i);
@@ -305,7 +341,7 @@ XLA_FFI_DEFINE_HANDLER(
 		.RemainingArgs()
 		.RemainingRets()
         .Attr<std::string_view>("callback_name")
-        .Attr<bool>("sync")
+        .Attr<std::string_view>("platform")
         .Attr<ffi::Dictionary>("attrs")
 );
 

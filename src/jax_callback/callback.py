@@ -1,15 +1,13 @@
 from functools import wraps
 import base64
 import pickle
-from jax import Array
-from typing import Callable, Any, overload, TypeVar, ParamSpec
+from typing import Callable, overload, TypeVar, ParamSpec
 import jax
-import jax.interpreters.mlir
-import jax.export
 import jax_callback_lib
-import hashlib
-import redis
-import functools
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 def register_callback(name: str, cb: Callable):
@@ -20,155 +18,131 @@ def register_callback(name: str, cb: Callable):
     """
     jax_callback_lib.register_callback(name, cb)
 
-P = ParamSpec('P')
-R = TypeVar('R')
 
 @overload
-def general_callback(cb: None = None, *, name: str, abstract_eval: Callable, sync: bool = False) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    ...
+def make_callback(
+    cb: None = None,
+    *,
+    name: str,
+    abstract_eval: Callable,
+    platform: str = "jax:cpu",
+    has_side_effect: bool = False,
+) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
 @overload
-def general_callback(cb: Callable[P, R], *, name: str, abstract_eval: Callable, sync: bool = False) -> Callable[P, R]:
-    ...
+def make_callback(
+    cb: Callable[P, R],
+    *,
+    name: str,
+    abstract_eval: Callable,
+    platform: str = "jax:cpu",
+    has_side_effect: bool = False,
+) -> Callable[P, R]: ...
 
 
-def general_callback(cb: Callable | None = None, *, name: str, abstract_eval: Callable, sync: bool = False):
+def make_callback(
+    cb: Callable | None = None,
+    *,
+    name: str,
+    abstract_eval: Callable,
+    platform: str = "jax:cpu",
+    has_side_effect: bool = False,
+):
+    """Create a callback that can be used in JAX-compiled code.
+
+    Wraps a Python callable so it can be invoked from within ``jax.jit``-compiled
+    functions via the FFI. The callback is registered by *name* in a C++ registry
+    and called through ``jax.ffi.ffi_call`` at runtime. Input/output pytrees are
+    automatically flattened and unflattened, and the actual output shape is
+    validated against the declared ``abstract_eval`` at call time.
+
+    Can be used directly or as a decorator::
+
+        # Direct usage
+        my_fn = make_callback(my_fn, name="my_fn", abstract_eval=my_abstract_eval)
+
+        # Decorator usage
+        @make_callback(name="my_fn", abstract_eval=my_abstract_eval)
+        def my_fn(x):
+            ...
+
+    Args:
+        cb: The Python callable to wrap. If ``None``, returns a decorator that
+            accepts the callable (enabling the ``@make_callback(...)`` syntax).
+        name: Unique name used to register the callback in the C++ FFI registry.
+            Must not already be registered to a different callable.
+        abstract_eval: A function with the same signature as *cb* that returns
+            a pytree of ``jax.ShapeDtypeStruct`` describing the expected output
+            shapes and dtypes. Used to determine output buffers before the
+            callback executes.
+        platform: Controls how GPU buffers are presented to the Python callback
+            and how results are copied back. Valid values:
+
+            - ``"jax:cuda"`` — pass buffers as JAX arrays on the CUDA device
+              (zero-copy). Results are copied device-to-device.
+            - ``"jax:cpu"`` (default) — copy buffers to host and pass as JAX
+              CPU arrays. Results are copied host-to-device.
+            - ``"numpy"`` — copy buffers to host and pass as NumPy arrays.
+              Results are copied host-to-device.
+        has_side_effect: If ``True``, marks the FFI call as having side effects,
+            preventing XLA from eliminating or reordering it.
+
+    Returns:
+        A wrapper with the same signature as *cb* that can be called inside
+        ``jax.jit``-compiled code. Positional inputs are considered as pytrees,
+        keyword arguments are passed as xla attributes.
+
+    Raises:
+        RuntimeError: If *name* is already registered to a different callable.
+        ValueError: If the actual output shape/dtype does not match
+            *abstract_eval* at runtime.
+    """
     if cb is None:
-        return lambda cb: general_callback(name=name, cb=cb, abstract_eval=abstract_eval, sync=sync)
-    def impl(*arrays, _treedef: str, _out_abstract_b64: str, **kwargs):
-        _treedef_bin: bytes = base64.b64decode(_treedef)
-        treedef = pickle.loads(_treedef_bin)
+        return lambda cb: make_callback(
+            name=name,
+            cb=cb,
+            abstract_eval=abstract_eval,
+            platform=platform,
+            has_side_effect=has_side_effect,
+        )
+
+    def impl(*arrays, _treedef_b64: str, _out_abstract_b64: str, **kwargs):
+        treedef = pickle.loads(base64.b64decode(_treedef_b64))
         out_abstract = pickle.loads(base64.b64decode(_out_abstract_b64))
         in_args = jax.tree.unflatten(treedef, arrays)
         out = cb(*in_args, **kwargs)
         # check that the abstract eval matches the actual output
         actual_out_abstract = jax.eval_shape(lambda x: x, out)
-        if not out_abstract == actual_out_abstract:
-            raise RuntimeError(f"{name}: Output shape {actual_out_abstract} does not match declared shape {out_abstract}")
+        if out_abstract != actual_out_abstract:
+            raise ValueError(
+                f"{name}: Output shape {actual_out_abstract} does not match declared shape {out_abstract}"
+            )
         return jax.tree.flatten(out)[0]
+
     register_callback(name, impl)
 
     @wraps(cb)
     def wrapper(*args, **kwargs):
         flat_args, treedef = jax.tree.flatten(args)
         treedef_bin = pickle.dumps(treedef)
-        treedef_b64 = base64.b64encode(treedef_bin).decode('ascii')
-        out_abstract = abstract_eval(*jax.eval_shape(lambda x:x, args), **kwargs)
+        treedef_b64 = base64.b64encode(treedef_bin).decode("ascii")
+        out_abstract = abstract_eval(*jax.eval_shape(lambda x: x, args), **kwargs)
         out_flat, out_treedef = jax.tree.flatten(out_abstract)
-        out_abstract_b64 = base64.b64encode(pickle.dumps(out_abstract)).decode('ascii')
+        out_abstract_b64 = base64.b64encode(pickle.dumps(out_abstract)).decode("ascii")
         attrs = dict(
-            _treedef = treedef_b64,
-            _out_abstract_b64 = out_abstract_b64,
-            **kwargs
+            _treedef_b64=treedef_b64, _out_abstract_b64=out_abstract_b64, **kwargs
         )
-        flat_out = list(jax.ffi.ffi_call(
-            'jax_cb_callback_fn', out_flat,
-            has_side_effect=True,
-        )(*flat_args, callback_name=name, sync=sync, attrs=attrs))
+        flat_out = list(
+            jax.ffi.ffi_call(
+                "jax_cb_callback_fn",
+                out_flat,
+                has_side_effect=has_side_effect,
+            )(*flat_args, callback_name=name, platform=platform, attrs=attrs)
+        )
         return jax.tree.unflatten(out_treedef, flat_out)
+
     return wrapper
-
-def make_callback(
-    name: str,
-    cb: Callable,
-    out_shapes: list[jax.ShapeDtypeStruct],
-    sync: bool = False,
-    **static_kwargs,
-) -> Callable[[list[Array]], list[Array]]:
-    """Register a callback and return a function that invokes it via JAX FFI.
-
-    Args:
-        name: Unique name for this callback in the C++ registry.
-        cb: Python callable. Called with (*args, **static_kwargs).
-              If sync=False, args are JAX arrays (on GPU).
-              If sync=True, args are numpy arrays (on CPU).
-        out_shapes: List of ShapeDtypeStruct describing the outputs.
-        sync: If True, cudaStreamSynchronize is called and args are copied to CPU
-              as numpy arrays. Returns should also be numpy arrays.
-        **static_kwargs: Arbitrary keyword arguments passed through FFI as attributes.
-    """
-    register_callback(name, cb)
-    def call(arrays: list[Array]) -> list[Array]:
-        return list(jax.ffi.ffi_call(
-            'jax_cb_callback_fn', out_shapes
-        )(*arrays, callback_name=name, sync=sync, attrs=static_kwargs))
-    return call
-
-
-def make_cb_flat(cb, in_treedef):
-    def _flat(flat_args):
-        args, kwargs = jax.tree.unflatten(in_treedef, flat_args)
-        out = cb(*args, **kwargs)
-        return jax.tree.flatten(out)[0]
-    return _flat
-
-
-class GraphWrapped:
-    cb: Callable
-    inst: dict[tuple[tuple[jax.ShapeDtypeStruct], jax.tree_util.PyTreeDef],
-                tuple[Callable, jax.tree_util.PyTreeDef]]
-    def __init__(self, cb: Callable):
-        self.cb = cb
-        self.inst = {}
-        functools.update_wrapper(self, cb)
-    def __call__(self, *args, **kwargs):
-        flat_args, in_treedef = jax.tree.flatten((args, kwargs))
-        in_shapes = tuple(jax.eval_shape(lambda x: x, flat_args))
-        key = (in_shapes, in_treedef)
-        if key not in self.inst:
-            out_shapes, out_tree_def = jax.tree.flatten(jax.eval_shape(self.cb, *args, **kwargs))
-            cb_flat = make_cb_flat(self.cb, in_treedef)
-            self.inst[key] = (make_callback(cb_flat, out_shapes), out_tree_def)
-        cb, out_tree_def = self.inst[key]
-        out_flat = cb(flat_args)
-        return jax.tree.unflatten(out_tree_def, out_flat)
-
-cache = redis.Redis(host='localhost', port=6379)
-
-def fingerprint(item: Any):
-    hasher = hashlib.sha256()
-    hasher.update(repr(item).encode('utf-8'))
-    return hasher.hexdigest()
-
-class GraphJitWrapped:
-    cb: Callable
-    inst: dict[tuple[tuple[jax.ShapeDtypeStruct], jax.tree_util.PyTreeDef],
-                tuple[Callable, jax.tree_util.PyTreeDef]]
-    cache_key: str
-    export_kwargs: dict[str, Any]
-    def __init__(self, cb: Callable, cache_key: str = '', **export_kwargs):
-        self.cb = cb
-        self.inst = {}
-        self.cache_key = cache_key
-        self.export_kwargs = export_kwargs
-    def __get__(self, instance, owner):
-        return functools.partial(self.__call__, instance)
-    def __call__(self, *args, **kwargs):
-        flat_args, in_treedef = jax.tree.flatten((args, kwargs))
-        in_shapes = tuple(jax.eval_shape(lambda x: x, flat_args))
-        key = fingerprint((in_shapes, in_treedef))
-        if key not in self.inst:
-            out_shapes, out_tree_def = jax.tree.flatten(jax.eval_shape(self.cb, *args, **kwargs))
-            if self.cache_key:
-                lookup = cache.get(f'jax:graphjitwrapped:{self.cache_key}:{key}')
-                if lookup:
-                    print("Cache hit for key:", key)
-                    exported = jax.export.deserialize(lookup)
-                else:
-                    cb_flat = jax.jit(make_cb_flat(self.cb, in_treedef))
-                    exported: jax.export.Exported = jax.export.export(cb_flat, **self.export_kwargs)(flat_args)
-                    print("Exported function:", exported)
-                    serialized = exported.serialize()
-                    cache.set(f'jax:graphjitwrapped:{self.cache_key}:{key}', bytes(serialized))
-            else:
-                cb_flat = jax.jit(make_cb_flat(self.cb, in_treedef))
-                exported: jax.export.Exported = jax.export.export(cb_flat)(flat_args)
-                print("Exported function:", exported)
-            self.inst[key] = (make_callback(exported.call, out_shapes), out_tree_def)
-        cb, out_tree_def = self.inst[key]
-        out_flat = cb(flat_args)
-        return jax.tree.unflatten(out_tree_def, out_flat)
 
 
 # Register FFI targets
 for name, cb in jax_callback_lib.get_ffi_registrations().items():
-    jax.ffi.register_ffi_target(name, cb, platform='CUDA')
+    jax.ffi.register_ffi_target(name, cb, platform="CUDA")
