@@ -1,6 +1,7 @@
 import jax
 import jax.numpy as jnp
 from jax_callback.callback import make_callback
+from jax_callback.subjit import SubJit
 
 
 # Simple callback that doubles each input array
@@ -52,3 +53,19 @@ def my_sync_callback(*arrays, msg="hello"):
 y = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
 sync_result = my_sync_callback(y, msg="This is a sync callback")
 print("Sync result:", sync_result)
+
+
+def fun(x):
+    print('Compiling fun')
+    return x + x @ x
+fun = SubJit('fun', fun)
+
+@jax.jit
+def bar(x):
+    print('Compiling bar')
+    return x * x + fun(x) + fun(x*2)
+
+print(bar.lower(jnp.array([1.0, 2.0, 3.0])).as_text())
+print(bar.lower(jnp.array([1.0, 2.0, 3.0])).compile().as_text())
+print(bar(jnp.array([1.0, 2.0, 3.0])))
+# print(fun.__call__.lower(jnp.array([1.0, 2.0, 3.0])).as_text())
