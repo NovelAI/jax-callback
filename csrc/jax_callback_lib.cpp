@@ -118,66 +118,48 @@ nb::ndarray<nb::jax> to_jax(const ffi::AnyBuffer &buffer) {
     );
 }
 
-nb::ndarray<nb::numpy> to_numpy(const ffi::AnyBuffer &buffer) {
-    auto [code, bits] = xla_dtype_to_dlpack(buffer.element_type());
-    auto dims = buffer.dimensions();
-    std::vector<size_t> shape(dims.begin(), dims.end());
-    nb::dlpack::dtype dtype = {code, bits, 1};
+struct HostBuffer {
+    void* ptr = nullptr;
+    size_t nbytes = 0;
+    std::vector<size_t> shape;
+    DlpackDtype dtype;
 
-    size_t nbytes = buffer.size_bytes();
-    void* host_ptr = malloc(nbytes);
-    if (!host_ptr) {
-        throw std::runtime_error("Failed to allocate host memory");
+    ~HostBuffer() {
+        if (ptr) cudaFreeHost(ptr);
     }
-    cudaError_t err = cudaMemcpy(host_ptr, buffer.untyped_data(), nbytes, cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        free(host_ptr);
-        throw std::runtime_error(std::string("cudaMemcpy D2H failed: ") + cudaGetErrorString(err));
+    HostBuffer() = default;
+    HostBuffer(HostBuffer&& o) noexcept
+        : ptr(o.ptr), nbytes(o.nbytes), shape(std::move(o.shape)), dtype(o.dtype) {
+        o.ptr = nullptr;
     }
+    HostBuffer& operator=(HostBuffer&& o) noexcept {
+        if (ptr) cudaFreeHost(ptr);
+        ptr = o.ptr; nbytes = o.nbytes; shape = std::move(o.shape); dtype = o.dtype;
+        o.ptr = nullptr;
+        return *this;
+    }
+    HostBuffer(const HostBuffer&) = delete;
+    HostBuffer& operator=(const HostBuffer&) = delete;
+};
 
-    nb::capsule owner(host_ptr, [](void* p) noexcept { free(p); });
-
+nb::ndarray<nb::numpy> wrap_numpy(HostBuffer& buf) {
+    nb::dlpack::dtype dt = {buf.dtype.code, buf.dtype.bits, 1};
+    void* p = buf.ptr;
+    buf.ptr = nullptr;  // transfer ownership to capsule
+    nb::capsule owner(p, [](void* p) noexcept { cudaFreeHost(p); });
     return nb::ndarray<nb::numpy>(
-        host_ptr,
-        dims.size(),
-        shape.data(),
-        owner,
-        nullptr,  // strides
-        dtype,
-        1,   // device_type = CPU
-        0    // device_id
-    );
+        p, buf.shape.size(), buf.shape.data(),
+        owner, nullptr, dt, 1, 0);
 }
 
-nb::ndarray<nb::jax> to_jax_cpu(const ffi::AnyBuffer &buffer) {
-    auto [code, bits] = xla_dtype_to_dlpack(buffer.element_type());
-    auto dims = buffer.dimensions();
-    std::vector<size_t> shape(dims.begin(), dims.end());
-    nb::dlpack::dtype dtype = {code, bits, 1};
-
-    size_t nbytes = buffer.size_bytes();
-    void* host_ptr = malloc(nbytes);
-    if (!host_ptr) {
-        throw std::runtime_error("Failed to allocate host memory");
-    }
-    cudaError_t err = cudaMemcpy(host_ptr, buffer.untyped_data(), nbytes, cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        free(host_ptr);
-        throw std::runtime_error(std::string("cudaMemcpy D2H failed: ") + cudaGetErrorString(err));
-    }
-
-    nb::capsule owner(host_ptr, [](void* p) noexcept { free(p); });
-
+nb::ndarray<nb::jax> wrap_jax_cpu(HostBuffer& buf) {
+    nb::dlpack::dtype dt = {buf.dtype.code, buf.dtype.bits, 1};
+    void* p = buf.ptr;
+    buf.ptr = nullptr;  // transfer ownership to capsule
+    nb::capsule owner(p, [](void* p) noexcept { cudaFreeHost(p); });
     return nb::ndarray<nb::jax>(
-        host_ptr,
-        dims.size(),
-        shape.data(),
-        owner,
-        nullptr,  // strides
-        dtype,
-        1,   // device_type = CPU
-        0    // device_id
-    );
+        p, buf.shape.size(), buf.shape.data(),
+        owner, nullptr, dt, 1, 0);
 }
 
 ffi::Error CopyToBuffer(cudaStream_t stream,
@@ -273,12 +255,13 @@ ffi::Error callback_fn_impl(
     std::string_view callback_name,
     std::string_view platform,
     ffi::Dictionary attrs) {
-    // Acquire GIL before any Python API calls
-    nb::gil_scoped_acquire gil;
 
-    // Look up callback in registry
+    // ---- Phase A: No GIL ----
+
+    // Look up callback in registry (nb::handle is a raw pointer copy, no Py_INCREF).
+    // Safe without GIL because entries are never removed from the registry.
     std::string name_str(callback_name);
-    nb::object callable;
+    nb::handle callable;
     {
         std::lock_guard<std::mutex> lock(registry_mutex);
         auto it = callback_registry()->find(name_str);
@@ -289,28 +272,67 @@ ffi::Error callback_fn_impl(
         callable = it->second;
     }
 
-    nb::dict kwargs = dict_from_ffi(attrs);
+    bool needs_d2h = (platform == "numpy" || platform == "jax:cpu");
 
-    // Synchronize stream before calling Python
+    // For CPU platforms: allocate pinned host buffers and enqueue async D2H copies
+    std::vector<HostBuffer> host_buffers;
+    if (needs_d2h) {
+        host_buffers.resize(args.size());
+        for (size_t i = 0; i < args.size(); ++i) {
+            auto may_arg = args.get<ffi::AnyBuffer>(i);
+            if (!may_arg) {
+                return may_arg.error();
+            }
+            auto& buf = may_arg.value();
+            auto [code, bits] = xla_dtype_to_dlpack(buf.element_type());
+            auto dims = buf.dimensions();
+
+            auto& hb = host_buffers[i];
+            hb.nbytes = buf.size_bytes();
+            hb.shape.assign(dims.begin(), dims.end());
+            hb.dtype = {code, bits};
+
+            cudaError_t err = cudaMallocHost(&hb.ptr, hb.nbytes);
+            if (err != cudaSuccess) {
+                return CudaErrorToStatus(err);
+            }
+            err = cudaMemcpyAsync(hb.ptr, buf.untyped_data(), hb.nbytes,
+                                  cudaMemcpyDeviceToHost, stream);
+            if (err != cudaSuccess) {
+                return CudaErrorToStatus(err);
+            }
+        }
+    }
+
+    // Synchronize: waits for all D2H copies and ensures prior GPU work is complete
     XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+
+    // ---- Phase B: GIL held ----
+    nb::gil_scoped_acquire gil;
+
+    nb::dict kwargs = dict_from_ffi(attrs);
 
     // Build argument list
     nb::list py_args;
-    for (size_t i = 0; i < args.size(); ++i) {
-        auto may_arg = args.get<ffi::AnyBuffer>(i);
-        if (!may_arg) {
-            return may_arg.error();
+    if (needs_d2h) {
+        for (size_t i = 0; i < host_buffers.size(); ++i) {
+            if (platform == "numpy") {
+                py_args.append(wrap_numpy(host_buffers[i]));
+            } else {
+                py_args.append(wrap_jax_cpu(host_buffers[i]));
+            }
         }
-        if (platform == "jax:cuda") {
+    } else if (platform == "jax:cuda") {
+        for (size_t i = 0; i < args.size(); ++i) {
+            auto may_arg = args.get<ffi::AnyBuffer>(i);
+            if (!may_arg) {
+                return may_arg.error();
+            }
             py_args.append(to_jax(may_arg.value()));
-        } else if (platform == "numpy") {
-            py_args.append(to_numpy(may_arg.value()));
-        } else if (platform == "jax:cpu") {
-            py_args.append(to_jax_cpu(may_arg.value()));
-        } else {
-            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
-                "Unknown platform: " + std::string(platform));
         }
+    } else {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+            "Unknown platform: " + std::string(platform));
     }
 
     // Call the Python callback: callable(*py_args, **kwargs)
