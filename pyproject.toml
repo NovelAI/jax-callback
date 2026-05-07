@@ -1,6 +1,6 @@
 [project]
 name = "jax-callback"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,12 +12,12 @@ dependencies = [
 requires = [
     "scikit-build-core>=0.8.0",
     "nanobind>=2.0.0",
+    "setuptools_scm>=8",
 ]
 build-backend = "scikit_build_core.build"
 
 [dependency-groups]
 dev = [
-    "redis",
     "flatbuffers",
     "nanobind>=2.0.0",
     "jax[cuda12]==0.8.2"
@@ -32,7 +32,12 @@ cmake.build-type = "Debug"
 cmake.args = []
 wheel.packages = ["src/jax_callback"]
 wheel.install-dir = "jax_callback"
+metadata.version.provider = "scikit_build_core.metadata.setuptools_scm"
+sdist.include = ["src/jax_callback/_version.py"]
 
 [tool.scikit-build.cmake.define]
 SKBUILD = "ON"
 CMAKE_VERBOSE_MAKEFILE = "ON"
+
+[tool.setuptools_scm]
+version_file = "src/jax_callback/_version.py"
