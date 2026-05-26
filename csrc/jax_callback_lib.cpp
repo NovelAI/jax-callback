@@ -162,20 +162,6 @@ nb::ndarray<nb::jax> wrap_jax_cpu(HostBuffer& buf) {
         owner, nullptr, dt, 1, 0);
 }
 
-ffi::Error CopyToBuffer(cudaStream_t stream,
-    nb::ndarray<> arr, ffi::AnyBuffer &buffer, cudaMemcpyKind kind) {
-    void* dst = buffer.untyped_data();
-    void* src = arr.data();
-    size_t size_bytes = buffer.size_bytes();
-
-    cudaError_t err = cudaMemcpyAsync(dst, src, size_bytes, kind, stream);
-    if (err != cudaSuccess) {
-        return ffi::Error(ffi::ErrorCode::kInternal,
-                            std::string("cudaMemcpyAsync failed: ") + cudaGetErrorString(err));
-    }
-    return ffi::Error();
-}
-
 // Convert a scalar attr value to a Python object
 nb::object scalar_to_python(const XLA_FFI_Scalar* scalar) {
     switch (scalar->dtype) {
@@ -338,7 +324,12 @@ ffi::Error callback_fn_impl(
     // Call the Python callback: callable(*py_args, **kwargs)
     nb::list out = nb::cast<nb::list>(callable(*py_args, **kwargs));
 
-    // Copy results back to output buffers
+    // Snapshot (dst, src, nbytes) for each output while we have the GIL, so we
+    // can release it for the actual enqueue + sync below. `out` stays alive in
+    // the enclosing GIL scope, so the src pointers remain valid.
+    struct OutCopy { void* dst; const void* src; size_t nbytes; };
+    std::vector<OutCopy> copies;
+    copies.reserve(out.size());
     cudaMemcpyKind copy_kind = (platform == "jax:cuda") ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
     for (size_t i = 0; i < out.size(); ++i) {
         nb::ndarray<> arr = nb::cast<nb::ndarray<>>(out[i]);
@@ -347,11 +338,17 @@ ffi::Error callback_fn_impl(
             return may_ret.error();
         }
         auto ret_buffer = may_ret.value();
-        XLA_FFI_RETURN_IF_ERROR(CopyToBuffer(stream, arr, *ret_buffer, copy_kind));
+        copies.push_back({ret_buffer->untyped_data(), arr.data(), ret_buffer->size_bytes()});
     }
 
-    // Synchronize to ensure copies complete before buffers are freed
-    XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+    if (!copies.empty()) {
+        nb::gil_scoped_release release;
+        for (auto& c : copies) {
+            XLA_FFI_CUDA_RETURN_IF_ERROR(
+                cudaMemcpyAsync(c.dst, c.src, c.nbytes, copy_kind, stream));
+        }
+        XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+    }
     return ffi::Error();
 }
 
