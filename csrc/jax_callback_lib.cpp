@@ -142,11 +142,19 @@ struct HostBuffer {
     HostBuffer& operator=(const HostBuffer&) = delete;
 };
 
+// Capsule deleters always run under Py_DECREF (GIL held). cudaFreeHost on
+// pinned memory can block while the driver unregisters the page-locked
+// region, so drop the GIL across it to unblock other Python threads.
+inline void free_host_drop_gil(void* p) noexcept {
+    nb::gil_scoped_release release;
+    cudaFreeHost(p);
+}
+
 nb::ndarray<nb::numpy> wrap_numpy(HostBuffer& buf) {
     nb::dlpack::dtype dt = {buf.dtype.code, buf.dtype.bits, 1};
     void* p = buf.ptr;
     buf.ptr = nullptr;  // transfer ownership to capsule
-    nb::capsule owner(p, [](void* p) noexcept { cudaFreeHost(p); });
+    nb::capsule owner(p, free_host_drop_gil);
     return nb::ndarray<nb::numpy>(
         p, buf.shape.size(), buf.shape.data(),
         owner, nullptr, dt, 1, 0);
@@ -156,7 +164,7 @@ nb::ndarray<nb::jax> wrap_jax_cpu(HostBuffer& buf) {
     nb::dlpack::dtype dt = {buf.dtype.code, buf.dtype.bits, 1};
     void* p = buf.ptr;
     buf.ptr = nullptr;  // transfer ownership to capsule
-    nb::capsule owner(p, [](void* p) noexcept { cudaFreeHost(p); });
+    nb::capsule owner(p, free_host_drop_gil);
     return nb::ndarray<nb::jax>(
         p, buf.shape.size(), buf.shape.data(),
         owner, nullptr, dt, 1, 0);
