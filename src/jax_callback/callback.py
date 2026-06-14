@@ -3,11 +3,31 @@ import base64
 import pickle
 from typing import Callable, overload, TypeVar, ParamSpec
 import jax
+import jax.numpy as jnp
 import jax_callback_lib
 
 
 P = ParamSpec("P")
 R = TypeVar("R")
+
+_BF16 = jnp.dtype(jnp.bfloat16)
+
+
+def _reject_unsupported_dtypes(name: str, platform: str, in_flat, out_flat):
+    """Raise a legible error for (platform, dtype) combinations the FFI handler
+    cannot service. ``numpy`` wraps host buffers as NumPy arrays, but NumPy has
+    no native bfloat16, so the zero-copy wrap fails deep inside the C++ handler
+    with an opaque "Unable to avoid copy" message. Catch it here instead."""
+    if platform != "numpy":
+        return
+    for kind, leaves in (("input", in_flat), ("output", out_flat)):
+        for leaf in leaves:
+            if jnp.dtype(leaf.dtype) == _BF16:
+                raise ValueError(
+                    f"{name}: platform 'numpy' does not support bfloat16 "
+                    f"({kind} array): NumPy has no native bfloat16 dtype. "
+                    f"Use platform 'jax:cpu' or 'jax:cuda' instead."
+                )
 
 
 def register_callback(name: str, cb: Callable):
@@ -127,6 +147,7 @@ def make_callback(
         treedef_b64 = base64.b64encode(treedef_bin).decode("ascii")
         out_abstract = abstract_eval(*jax.eval_shape(lambda x: x, args), **kwargs)
         out_flat, out_treedef = jax.tree.flatten(out_abstract)
+        _reject_unsupported_dtypes(name, platform, flat_args, out_flat)
         out_abstract_b64 = base64.b64encode(pickle.dumps(out_abstract)).decode("ascii")
         attrs = dict(
             _treedef_b64=treedef_b64, _out_abstract_b64=out_abstract_b64, **kwargs
