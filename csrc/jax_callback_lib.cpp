@@ -1,4 +1,5 @@
 #include "xla/ffi/api/api.h"
+#include "pinned_pool.h"
 #include <cstdint>
 #include <stddef.h>
 #include <nanobind/nanobind.h>
@@ -17,6 +18,9 @@ namespace ffi = xla::ffi;
 namespace nb = nanobind;
 
 namespace {
+
+using jax_callback::pinned_pool;
+using jax_callback::return_to_pinned_pool;
 
 #define XLA_FFI_RETURN_IF_ERROR(expr)        \
   do {                                       \
@@ -125,7 +129,7 @@ struct HostBuffer {
     DlpackDtype dtype;
 
     ~HostBuffer() {
-        if (ptr) cudaFreeHost(ptr);
+        if (ptr) pinned_pool()->free(ptr);
     }
     HostBuffer() = default;
     HostBuffer(HostBuffer&& o) noexcept
@@ -133,7 +137,7 @@ struct HostBuffer {
         o.ptr = nullptr;
     }
     HostBuffer& operator=(HostBuffer&& o) noexcept {
-        if (ptr) cudaFreeHost(ptr);
+        if (ptr) pinned_pool()->free(ptr);
         ptr = o.ptr; nbytes = o.nbytes; shape = std::move(o.shape); dtype = o.dtype;
         o.ptr = nullptr;
         return *this;
@@ -142,19 +146,11 @@ struct HostBuffer {
     HostBuffer& operator=(const HostBuffer&) = delete;
 };
 
-// Capsule deleters always run under Py_DECREF (GIL held). cudaFreeHost on
-// pinned memory can block while the driver unregisters the page-locked
-// region, so drop the GIL across it to unblock other Python threads.
-inline void free_host_drop_gil(void* p) noexcept {
-    nb::gil_scoped_release release;
-    cudaFreeHost(p);
-}
-
 nb::ndarray<nb::numpy> wrap_numpy(HostBuffer& buf) {
     nb::dlpack::dtype dt = {buf.dtype.code, buf.dtype.bits, 1};
     void* p = buf.ptr;
     buf.ptr = nullptr;  // transfer ownership to capsule
-    nb::capsule owner(p, free_host_drop_gil);
+    nb::capsule owner(p, return_to_pinned_pool);
     return nb::ndarray<nb::numpy>(
         p, buf.shape.size(), buf.shape.data(),
         owner, nullptr, dt, 1, 0);
@@ -164,7 +160,7 @@ nb::ndarray<nb::jax> wrap_jax_cpu(HostBuffer& buf) {
     nb::dlpack::dtype dt = {buf.dtype.code, buf.dtype.bits, 1};
     void* p = buf.ptr;
     buf.ptr = nullptr;  // transfer ownership to capsule
-    nb::capsule owner(p, free_host_drop_gil);
+    nb::capsule owner(p, return_to_pinned_pool);
     return nb::ndarray<nb::jax>(
         p, buf.shape.size(), buf.shape.data(),
         owner, nullptr, dt, 1, 0);
@@ -286,7 +282,7 @@ ffi::Error callback_fn_impl(
             hb.shape.assign(dims.begin(), dims.end());
             hb.dtype = {code, bits};
 
-            cudaError_t err = cudaMallocHost(&hb.ptr, hb.nbytes);
+            cudaError_t err = pinned_pool()->alloc(hb.nbytes, &hb.ptr);
             if (err != cudaSuccess) {
                 return CudaErrorToStatus(err);
             }
