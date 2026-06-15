@@ -237,7 +237,7 @@ nb::dict dict_from_ffi(const ffi::Dictionary& dict) {
     return dict_from_raw_attrs(dict.raw_attrs());
 }
 
-ffi::Error callback_fn_impl(
+ffi::Error callback_fn_inner(
     cudaStream_t stream,
     int32_t device,
     ffi::RemainingArgs args,
@@ -354,6 +354,29 @@ ffi::Error callback_fn_impl(
         XLA_FFI_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
     }
     return ffi::Error();
+}
+
+// Thin wrapper that converts any escaping C++/Python exception into an
+// ffi::Error. XLA invokes the handler through an `extern "C"` boundary with no
+// try/catch of its own, so letting an exception unwind out of here is undefined
+// behaviour. Python callbacks routinely raise, so this is the normal error path.
+ffi::Error callback_fn_impl(
+    cudaStream_t stream,
+    int32_t device,
+    ffi::RemainingArgs args,
+    ffi::RemainingRets rets,
+    std::string_view callback_name,
+    std::string_view platform,
+    ffi::Dictionary attrs) {
+    try {
+        return callback_fn_inner(stream, device, args, rets,
+                                 callback_name, platform, attrs);
+    } catch (const std::exception& e) {
+        // Covers nb::python_error too (it derives from std::exception); its
+        // what() yields the Python traceback and is GIL-safe internally.
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          std::string("callback failed: ") + e.what());
+    }
 }
 
 XLA_FFI_DEFINE_HANDLER(
