@@ -104,7 +104,7 @@ DlpackDtype xla_dtype_to_dlpack(ffi::DataType xla_dtype) {
     }
 }
 
-nb::ndarray<nb::jax> to_jax(const ffi::AnyBuffer &buffer) {
+nb::ndarray<nb::jax> to_jax(const ffi::AnyBuffer &buffer, int32_t device) {
     auto [code, bits] = xla_dtype_to_dlpack(buffer.element_type());
     auto dims = buffer.dimensions();
     std::vector<size_t> shape(dims.begin(), dims.end());
@@ -117,8 +117,8 @@ nb::ndarray<nb::jax> to_jax(const ffi::AnyBuffer &buffer) {
         nb::handle(),  // no owner
         nullptr,       // strides
         dtype,
-        2,   // device_type = CUDA
-        0    // device_id
+        2,        // device_type = CUDA
+        device    // device_id
     );
 }
 
@@ -318,7 +318,7 @@ ffi::Error callback_fn_impl(
             if (!may_arg) {
                 return may_arg.error();
             }
-            py_args.append(to_jax(may_arg.value()));
+            py_args.append(to_jax(may_arg.value(), device));
         }
     } else {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
