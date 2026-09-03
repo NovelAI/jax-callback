@@ -53,6 +53,7 @@ file(GLOB CC_SOURCES
 
 # Create C extension
 nanobind_add_module(jax_callback_lib
+    FREE_THREADED
     ${CC_SOURCES}
 )
 

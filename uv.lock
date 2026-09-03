@@ -11,9 +11,6 @@ resolution-markers = [
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P7D"
 
-[options.exclude-newer-package]
-ty = false
-
 [[package]]
 name = "colorama"
 version = "0.4.6"
@@ -65,6 +62,9 @@ cuda12 = [
 [[package]]
 name = "jax-callback"
 source = { editable = "." }
+dependencies = [
+    { name = "jax" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -75,6 +75,7 @@ dev = [
 ]
 
 [package.metadata]
+requires-dist = [{ name = "jax", specifier = ">=0.8.1" }]
 
 [package.metadata.requires-dev]
 dev = [
