@@ -71,6 +71,11 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
       - name: Download all wheel artifacts
         uses: actions/download-artifact@v4
         with:
@@ -81,11 +86,103 @@ jobs:
       - name: List wheels
         run: ls -la wheels/
 
+      # Flat (PEP 503 style) index pages linking to this release's wheels, so the
+      # release can be used as a --find-links source by pip and uv. index.html lists
+      # every wheel; index-cu<ver>.html lists a single CUDA flavour (an unpinned
+      # install from the combined page resolves to the highest local version, i.e.
+      # the newest CUDA).
+      - name: Generate flat index
+        id: index
+        run: |
+          python3 make_flat_index.py \
+            "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/" \
+            index wheels/*.whl
+          # Package version (without the +cuNN.N local tag), taken from the first wheel.
+          for w in wheels/*.whl; do version=$(basename "$w" | cut -d- -f2 | cut -d+ -f1); break; done
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ steps.index.outputs.version }}
+        run: |
+          BASE="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          {
+            echo "jax-callback ${VERSION}, built from commit ${{ github.sha }}."
+            echo
+            echo "Wheels are built per CUDA major version and carry a \`+cuNN.N\` local version tag."
+            echo "The matching \`nvidia-cuda-runtime\` package is required at runtime."
+            echo
+            echo "Install with pip or uv via the attached flat index pages:"
+            echo
+            echo '```'
+            for idx in index/index-*.html; do
+              echo "uv pip install --find-links ${BASE}/$(basename "$idx") jax-callback==${VERSION}"
+            done
+            echo '```'
+            echo
+            echo "A rolling [latest](https://github.com/${{ github.repository }}/releases/tag/latest) release carries the same pages for the newest version, giving a stable \`--find-links\` URL."
+          } > notes.md
+          cat notes.md
+
       - name: Create Release and Upload Assets
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
-          files: wheels/*.whl
+          body_path: notes.md
+          files: |
+            wheels/*.whl
+            index/*.html
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Rolling "latest" release: its index pages always point at the wheels of the
+      # newest versioned release, giving a stable --find-links URL:
+      #   https://github.com/<owner>/jax-callback/releases/download/latest/index-cu12.8.html
+      - name: Update rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.index.outputs.version }}
+        run: |
+          LATEST=latest
+          BASE="https://github.com/${GH_REPO}/releases/download/${LATEST}"
+          TARGET=$(gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" --jq .object.sha)
+          # Annotated tags point at a tag object; dereference to the commit.
+          TYPE=$(gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" --jq .object.type)
+          if [ "$TYPE" = "tag" ]; then
+            TARGET=$(gh api "repos/${GH_REPO}/git/tags/${TARGET}" --jq .object.sha)
+          fi
+          {
+            echo "Rolling pointer to the newest release. Currently **${VERSION}** ([release ${RELEASE_TAG}](https://github.com/${GH_REPO}/releases/tag/${RELEASE_TAG}), commit ${TARGET})."
+            echo
+            echo "The attached pages are flat package indexes linking to that release's wheels, one per CUDA flavour:"
+            echo
+            echo '```'
+            for idx in index/index-*.html; do
+              echo "uv pip install --find-links ${BASE}/$(basename "$idx") jax-callback"
+            done
+            echo '```'
+            echo
+            echo 'or in `pyproject.toml`:'
+            echo
+            echo '```toml'
+            echo '[[tool.uv.index]]'
+            echo 'name = "jax-callback"'
+            echo "url = \"${BASE}/index-cu12.8.html\""
+            echo 'format = "flat"'
+            echo 'explicit = true'
+            echo
+            echo '[tool.uv.sources]'
+            echo 'jax-callback = { index = "jax-callback" }'
+            echo '```'
+          } > latest-notes.md
+          TITLE="jax-callback latest (${VERSION})"
+          if gh release view "$LATEST" >/dev/null 2>&1; then
+            gh release upload "$LATEST" index/*.html --clobber
+            gh release edit "$LATEST" --title "$TITLE" --notes-file latest-notes.md
+            # Move the tag to the released commit.
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${LATEST}" -f sha="$TARGET" -F force=true >/dev/null
+          else
+            gh release create "$LATEST" index/*.html --target "$TARGET" --title "$TITLE" --notes-file latest-notes.md
+          fi
