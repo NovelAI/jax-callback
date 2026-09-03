@@ -25,7 +25,7 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         python-version: ['cp311', 'cp312', 'cp313', 'cp314']
-        cuda-version: ['12.8']
+        cuda-version: ['12.8', '13.0']
 
     steps:
       - name: Checkout
@@ -47,8 +47,10 @@ jobs:
         uses: pypa/cibuildwheel@v3.3.1
         env:
           CIBW_BUILD: ${{ matrix.python-version }}-manylinux_x86_64
-          CIBW_MANYLINUX_X86_64_IMAGE: sameli/manylinux_2_34_x86_64_cuda_12.8
+          CIBW_MANYLINUX_X86_64_IMAGE: sameli/manylinux_2_34_x86_64_cuda_${{ matrix.cuda-version }}
           CIBW_BUILD_VERBOSITY: 1
+          # Don't vendor libcudart; resolve it at runtime from the nvidia-cuda-runtime pip package via RPATH.
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: auditwheel repair --exclude libcudart.so.${{ env.MATRIX_CUDA_MAJOR }} -w {dest_dir} {wheel}
 
       - name: Rename wheel with CUDA tag
         run: |

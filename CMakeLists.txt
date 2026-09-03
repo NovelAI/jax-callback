@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 
 project(jax_callback LANGUAGES CXX CUDA)
-set(CMAKE_INSTALL_RPATH "$ORIGIN/nvidia/cuda_runtime/lib")
 # Make sure RPATH is used instead of RUNPATH
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
 
@@ -31,6 +30,17 @@ execute_process(
 
 find_package(nanobind CONFIG REQUIRED)
 find_package(CUDAToolkit REQUIRED)
+
+# libcudart is not bundled into the wheel; it is resolved at runtime from the
+# nvidia-cuda-runtime pip package, whose install layout changed in CUDA 13:
+#   cu12: site-packages/nvidia/cuda_runtime/lib/libcudart.so.12
+#   cu13: site-packages/nvidia/cu13/lib/libcudart.so.13
+if(CUDAToolkit_VERSION_MAJOR GREATER_EQUAL 13)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN/nvidia/cu${CUDAToolkit_VERSION_MAJOR}/lib")
+else()
+    set(CMAKE_INSTALL_RPATH "$ORIGIN/nvidia/cuda_runtime/lib")
+endif()
+message(STATUS "CUDA ${CUDAToolkit_VERSION}; install RPATH: ${CMAKE_INSTALL_RPATH}")
 
 if (${NO_OPTIONS_FILE})
     set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES "0")
