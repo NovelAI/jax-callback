@@ -1,7 +1,10 @@
 import functools
-from .callback import make_callback
+from collections.abc import Callable
+
 import jax
-from typing import Callable, Any
+
+from .callback import make_callback
+
 
 class SubJit:
     cb_jit: Callable

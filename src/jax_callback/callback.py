@@ -1,11 +1,12 @@
-from functools import wraps
 import base64
 import pickle
-from typing import Callable, overload, TypeVar, ParamSpec
+from collections.abc import Callable
+from functools import wraps
+from typing import ParamSpec, TypeVar, overload
+
 import jax
 import jax.numpy as jnp
 import jax_callback_lib
-
 
 P = ParamSpec("P")
 R = TypeVar("R")
